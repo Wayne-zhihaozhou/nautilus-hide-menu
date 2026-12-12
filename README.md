@@ -113,8 +113,10 @@ GTK4 文档（`gtk_widget_insert_action_group`）明确：
 于是本项目：
 
 1. 注册一个 `NautilusMenuProvider`，让 nautilus 用 GModule 把本 `.so` 加载**进自己的进程**；
-2. 每次要弹右键菜单时（`get_file_items` / `get_background_items` 被调用），
-   用 `g_idle_add` + 短 `g_timeout_add` 抓当前已显示的 `GtkPopover`；
+2. 启动一个**常驻的 idle 轮询**（`g_idle_add` + handler 返回 `G_SOURCE_CONTINUE`）：
+   主循环一空闲就遍历窗口控件树，给每个已显示的 `GtkPopover` 插影子组。
+   这样无论右键菜单在「哪一刻」被弹出——空白处右键、还是左键选中后再右键——
+   只要它出现，最多一个 tick 内就会被处理，**不依赖**回调触发的精确时机；
 3. 在**该 Popover 自己身上**插入一个只含 `compress / send-email / move-to-trash`
    三个 **disabled** 动作、前缀为 `view` 的 `GSimpleActionGroup`。
 
@@ -246,11 +248,9 @@ gresource extract /usr/bin/nautilus \
 
 ### 7.4 可选改进方向
 
-- **更精准的触发时机**：目前用 idle+40ms timeout 兜底。若想零闪烁，可在
-  `get_file_items` 阶段就把影子组挂到「即将成为 popover 父控件」的视图控件上——
-  但那会连带影响 `Delete` 快捷键，故未采用。
-- **避免重复插入**：同一 popover 上重复插入同名组是「替换」，幂等但会产生临时对象；
-  可用 `GHashTable` + `g_object_weak_ref` 记录已处理的 popover。当前实现为简单起见未做。
+- **触发时机（已修正）**：早期用 idle+40ms timeout 且只跑一次，导致「先左键选中、再右键」时回调在**选中瞬间**就触发、轮询那时根本没有菜单弹层可打；改为常驻 idle 轮询后，任菜单出现都会在下一个 tick 被处理，两种右键都覆盖到。
+- **零闪烁（未做）**：若想完全无闪，需在 `get_file_items` 阶段就把影子组挂到「即将成为 popover 父控件」的视图控件上——但那会连带影响 `Delete` 快捷键，故未采用。
+- **避免重复插入**：同一 popover 上重复插入同名组是「替换」，幂等但会产生临时对象；当前用 `PATCH_MARK`（`g_object_set_data`）标记已处理 popover，跳过重复插入。
 - **配置化**：把 `TARGET_ACTIONS` 改为从 `~/.config/nautilus-hide-menu.conf` 读取。
 
 ### 7.5 回滚
@@ -270,8 +270,8 @@ gresource extract /usr/bin/nautilus \
 | `TARGET_ACTIONS[]` | 要隐藏的动作名清单（唯一常用改动点） |
 | `make_shadow_group()` | 造一个只含三个 disabled 动作的 `GSimpleActionGroup` |
 | `patch_widget()` | 递归遍历控件树，对每个可见 `GtkPopover` 插入影子组 |
-| `patch_all_popovers()` | 从当前 `GtkApplication` 取所有窗口后遍历 |
-| `schedule_patch()` | `g_idle_add` + `g_timeout_add(40ms)` 兜底 |
+| `patch_all_popovers()` | 常驻 idle 轮询（返回 `G_SOURCE_CONTINUE`），每次遍历所有窗口的可见 `GtkPopover` 并补影子组 |
+| `schedule_patch()` | 首调起一个常驻 idle 轮询源（单例，避免多次回调重复开源）；handler 返回 `G_SOURCE_CONTINUE` 一直跑 |
 | `hide_menu_provider_get_file_items()` | 每次右键被调用 → 触发 `schedule_patch()` |
 | `G_DEFINE_DYNAMIC_TYPE_EXTENDED(... G_IMPLEMENT_INTERFACE_DYNAMIC ...)` | 注册类型并实现 `NautilusMenuProvider` 接口 |
 | `nautilus_module_initialize/list_types` | GModule 入口；`initialize` 里 `register_type(module)` |

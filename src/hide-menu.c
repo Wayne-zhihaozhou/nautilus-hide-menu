@@ -49,6 +49,12 @@ make_shadow_group (void)
     return G_ACTION_GROUP (g);
 }
 
+/* Marker stored on a popover once we have shadowed its actions. Lets the
+ * continuous poller skip already-patched popovers instead of re-inserting the
+ * same group every tick (GTK4 replaces same-name groups, but that still allocs
+ * a fresh GSimpleActionGroup + three actions each time). */
+#define PATCH_MARK "nautilus-hide-menu.patched"
+
 /* Walk the widget tree and shadow the three actions on every visible popup. */
 static void
 patch_widget (GtkWidget *w)
@@ -56,9 +62,12 @@ patch_widget (GtkWidget *w)
     GtkWidget *child;
 
     if (GTK_IS_POPOVER (w) && gtk_widget_get_visible (w)) {
-        GActionGroup *g = make_shadow_group ();
-        gtk_widget_insert_action_group (w, "view", g);
-        g_object_unref (g);
+        if (g_object_get_data (G_OBJECT (w), PATCH_MARK) == NULL) {
+            GActionGroup *g = make_shadow_group ();
+            gtk_widget_insert_action_group (w, "view", g);
+            g_object_unref (g);
+            g_object_set_data (G_OBJECT (w), PATCH_MARK, GINT_TO_POINTER (1));
+        }
     }
     for (child = gtk_widget_get_first_child (w);
          child != NULL;
@@ -66,6 +75,10 @@ patch_widget (GtkWidget *w)
         patch_widget (child);
 }
 
+/* Continuously poll the widget tree. Returns G_SOURCE_CONTINUE so GTK re-runs
+ * it every idle cycle until we stop: any popover that appears at any moment —
+ * background right-click, or file selection shown after a left-click pick — is
+ * shadowed within one tick regardless of when get_file_items fired. */
 static gboolean
 patch_all_popovers (gpointer data)
 {
@@ -79,14 +92,19 @@ patch_all_popovers (gpointer data)
         for (l = windows; l != NULL; l = l->next)
             patch_widget (GTK_WIDGET (l->data));
     }
-    return G_SOURCE_REMOVE;
+    return G_SOURCE_CONTINUE;
 }
+
+static guint patch_idle_id = 0;
 
 static void
 schedule_patch (void)
 {
-    g_idle_add (patch_all_popovers, NULL);
-    g_timeout_add (40, patch_all_popovers, NULL);
+    /* One persistent idle poller for the life of the process. The callbacks are
+     * called on every right-click, so without this guard each call would spawn
+     * another repeating source and multiply the tree walk. */
+    if (patch_idle_id == 0)
+        patch_idle_id = g_idle_add (patch_all_popovers, NULL);
 }
 
 /* --- NautilusMenuProvider ------------------------------------------------ */
