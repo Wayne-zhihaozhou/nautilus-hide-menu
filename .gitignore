@@ -1,0 +1,7 @@
+# Build artifacts
+*.so
+libhide-menu.so
+
+# Editor / OS noise
+*.swp
+.DS_Store
