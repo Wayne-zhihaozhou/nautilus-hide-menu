@@ -113,10 +113,15 @@ GTK4 文档（`gtk_widget_insert_action_group`）明确：
 于是本项目：
 
 1. 注册一个 `NautilusMenuProvider`，让 nautilus 用 GModule 把本 `.so` 加载**进自己的进程**；
-2. 启动一个**常驻的 idle 轮询**（`g_idle_add` + handler 返回 `G_SOURCE_CONTINUE`）：
-   主循环一空闲就遍历窗口控件树，给每个已显示的 `GtkPopover` 插影子组。
-   这样无论右键菜单在「哪一刻」被弹出——空白处右键、还是左键选中后再右键——
-   只要它出现，最多一个 tick 内就会被处理，**不依赖**回调触发的精确时机；
+2. 在每次菜单请求（`get_file_items` / `get_background_items`）时启动一轮
+   **限时、有限次**的扫描（`g_timeout_add(16ms)`，最长 3 秒，命中即停）：
+   每个 tick 遍历窗口控件树，给已显示的 `GtkPopover` 插影子组。
+   因为 `get_file_items` 早于弹层 map 执行（首次 tick 时菜单还不存在），需要几次短重试；
+   但重试**次数有上限**，补完影子组立刻删源，所以无论右键菜单在「哪一刻」弹出
+   （空白处右键、左键选中后再右键）都能覆盖，且不占 CPU。
+   ⚠️ 早期版本用的是 `g_idle_add` + `G_SOURCE_CONTINUE` 的**永久轮询**，
+   那会让主循环永无空闲、单核 100% 空转（`--gapplication-service` 次级实例还会
+   因此赖着不退出），已改掉——见 6 的“CPU 空转”与 7.4；
 3. 在**该 Popover 自己身上**插入一个只含 `compress / send-email / move-to-trash`
    三个 **disabled** 动作、前缀为 `view` 的 `GSimpleActionGroup`。
 
@@ -193,6 +198,8 @@ grep -o 'libhide-menu[^ ]*' /proc/$pid/maps
 | 菜单没变化 | `make verify` 看是否加载；确认没有旧的 `.py` 扩展在同一目录抢跑；确认重启的是**新**进程 |
 | 日志有 `pygobject initialization failed` | `libnautilus-python.so` 的老问题，与本扩展无关，可忽略 |
 | 右键后菜单闪一下才消失 | 影子组是在弹层出现后（idle/timeout）才插入的，属预期；不影响最终结果 |
+| **nautilus 单核 100%、`--gapplication-service` 实例几十秒都不退出** | 曾用永久 `g_idle_add` 轮询（handler 返回 `G_SOURCE_CONTINUE`）：idle 源永远就绪 → 主循环永不空闲 → 空转。现已改为「菜单请求时触发的限时扫描」（16ms × 最长 3 秒，命中即删源）。用 `ps -o pid,etime,pcpu,args -C nautilus` 可对比验证：空闲时应为 0.0% |
+| 旧版扩展残留的空转进程 | 已加载旧 `.so` 的进程不会自愈，`make restart` 或 `nautilus -q` + `kill` 掉旧进程即可 |
 
 重启 nautilus 的稳妥写法（**不要**用 `pkill -f nautilus`，会连自己 shell 一起杀）：
 
@@ -248,7 +255,8 @@ gresource extract /usr/bin/nautilus \
 
 ### 7.4 可选改进方向
 
-- **触发时机（已修正）**：早期用 idle+40ms timeout 且只跑一次，导致「先左键选中、再右键」时回调在**选中瞬间**就触发、轮询那时根本没有菜单弹层可打；改为常驻 idle 轮询后，任菜单出现都会在下一个 tick 被处理，两种右键都覆盖到。
+- **触发时机（已修正）**：早期用 idle+40ms timeout 且只跑一次，导致「先左键选中、再右键」时回调在**选中瞬间**就触发、轮询那时根本没有菜单弹层可打；后来改成常驻 idle 轮询解决了覆盖问题，但引入 CPU 空转（见下条）；现为「请求触发的限时扫描」：`schedule_patch()` 每次菜单请求重置 3 秒截止时间，`scan_tick()` 每 16ms 扫一次、命中或超时即删源，两种右键都覆盖且空闲零开销。
+- **CPU 空转（已修正）**：`g_idle_add()` 的源在被移除前**每轮主循环都会就绪**，handler 返回 `G_SOURCE_CONTINUE` 就等于死循环；GTK 主循环因此从不进入休眠，nautilus 单核 100%，并且这种「永远有活干」的进程让 `--gapplication-service` 次级实例迟迟无法退出，表现为「凭空多出两个 nautilus 挂了 40 分钟」。教训：**任何 `G_SOURCE_CONTINUE` 的 idle 源都必须有明确终止条件**。实测同一测试程序：旧实现空闲 2 秒耗 CPU 2.000s，现实现 0.000s。
 - **零闪烁（未做）**：若想完全无闪，需在 `get_file_items` 阶段就把影子组挂到「即将成为 popover 父控件」的视图控件上——但那会连带影响 `Delete` 快捷键，故未采用。
 - **避免重复插入**：同一 popover 上重复插入同名组是「替换」，幂等但会产生临时对象；当前用 `PATCH_MARK`（`g_object_set_data`）标记已处理 popover，跳过重复插入。
 - **配置化**：把 `TARGET_ACTIONS` 改为从 `~/.config/nautilus-hide-menu.conf` 读取。
@@ -269,9 +277,9 @@ gresource extract /usr/bin/nautilus \
 |---|---|
 | `TARGET_ACTIONS[]` | 要隐藏的动作名清单（唯一常用改动点） |
 | `make_shadow_group()` | 造一个只含三个 disabled 动作的 `GSimpleActionGroup` |
-| `patch_widget()` | 递归遍历控件树，对每个可见 `GtkPopover` 插入影子组 |
-| `patch_all_popovers()` | 常驻 idle 轮询（返回 `G_SOURCE_CONTINUE`），每次遍历所有窗口的可见 `GtkPopover` 并补影子组 |
-| `schedule_patch()` | 首调起一个常驻 idle 轮询源（单例，避免多次回调重复开源）；handler 返回 `G_SOURCE_CONTINUE` 一直跑 |
+| `patch_widget()` | 递归遍历控件树，对每个可见 `GtkPopover` 插入影子组；返回本轮是否新补过（用于“命中即停”） |
+| `scan_tick()` | 限时扫描的一个 tick：遍历所有窗口补影子组，补到或超过 `scan_deadline` 就 `G_SOURCE_REMOVE` 并清 `scan_source_id`；无窗口时立即停 |
+| `schedule_patch()` | 每次菜单请求调用：把 `scan_deadline` 设为 now+3s，若已有扫描在跑则复用（不重复开源），否则 `g_timeout_add(16ms, scan_tick)` |
 | `hide_menu_provider_get_file_items()` | 每次右键被调用 → 触发 `schedule_patch()` |
 | `G_DEFINE_DYNAMIC_TYPE_EXTENDED(... G_IMPLEMENT_INTERFACE_DYNAMIC ...)` | 注册类型并实现 `NautilusMenuProvider` 接口 |
 | `nautilus_module_initialize/list_types` | GModule 入口；`initialize` 里 `register_type(module)` |

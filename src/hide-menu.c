@@ -49,17 +49,19 @@ make_shadow_group (void)
     return G_ACTION_GROUP (g);
 }
 
-/* Marker stored on a popover once we have shadowed its actions. Lets the
- * continuous poller skip already-patched popovers instead of re-inserting the
- * same group every tick (GTK4 replaces same-name groups, but that still allocs
- * a fresh GSimpleActionGroup + three actions each time). */
+/* Marker stored on a popover once we have shadowed its actions. Lets the scan
+ * skip already-patched popovers instead of re-inserting the same group on every
+ * retry (GTK4 replaces same-name groups, but that still allocs a fresh
+ * GSimpleActionGroup + three actions each time). */
 #define PATCH_MARK "nautilus-hide-menu.patched"
 
-/* Walk the widget tree and shadow the three actions on every visible popup. */
-static void
+/* Walk the widget tree and shadow the three actions on every visible popup.
+ * Returns TRUE if at least one new popover got patched during this pass. */
+static gboolean
 patch_widget (GtkWidget *w)
 {
     GtkWidget *child;
+    gboolean patched = FALSE;
 
     if (GTK_IS_POPOVER (w) && gtk_widget_get_visible (w)) {
         if (g_object_get_data (G_OBJECT (w), PATCH_MARK) == NULL) {
@@ -67,44 +69,69 @@ patch_widget (GtkWidget *w)
             gtk_widget_insert_action_group (w, "view", g);
             g_object_unref (g);
             g_object_set_data (G_OBJECT (w), PATCH_MARK, GINT_TO_POINTER (1));
+            patched = TRUE;
         }
     }
     for (child = gtk_widget_get_first_child (w);
          child != NULL;
          child = gtk_widget_get_next_sibling (child))
-        patch_widget (child);
+        patched |= patch_widget (child);
+    return patched;
 }
 
-/* Continuously poll the widget tree. Returns G_SOURCE_CONTINUE so GTK re-runs
- * it every idle cycle until we stop: any popover that appears at any moment —
- * background right-click, or file selection shown after a left-click pick — is
- * shadowed within one tick regardless of when get_file_items fired. */
+/* Scan interval while a menu request is pending, and how long we are willing to
+ * keep scanning for it. get_file_items() runs before the popover is mapped, so
+ * the menu simply does not exist on the first tick; we need a few short retries,
+ * but a *bounded* number of them. */
+#define SCAN_INTERVAL_MS 16
+#define SCAN_MAX_US      (3 * G_TIME_SPAN_SECOND)
+
+static guint  scan_source_id = 0;
+static gint64 scan_deadline  = 0;
+
+/* One tick of the bounded scan. Stops as soon as something was patched (the
+ * group stays on the popover afterwards, so there is nothing left to do) or as
+ * soon as the deadline passes. */
 static gboolean
-patch_all_popovers (gpointer data)
+scan_tick (gpointer data)
 {
     GApplication *app;
     GList *windows, *l;
+    gboolean patched = FALSE;
     (void) data;
 
     app = g_application_get_default ();
-    if (app != NULL && GTK_IS_APPLICATION (app)) {
-        windows = gtk_application_get_windows (GTK_APPLICATION (app));
-        for (l = windows; l != NULL; l = l->next)
-            patch_widget (GTK_WIDGET (l->data));
+    windows = GTK_IS_APPLICATION (app)
+              ? gtk_application_get_windows (GTK_APPLICATION (app))
+              : NULL;
+    for (l = windows; l != NULL; l = l->next)
+        patched |= patch_widget (GTK_WIDGET (l->data));
+
+    /* Stop when something was patched (the group stays on the popover, so
+     * there is nothing left to do), when there is nothing to scan (e.g. a
+     * --gapplication-service instance woken only for D-Bus traffic), or when
+     * the deadline passed. Always terminal: never poll forever. */
+    if (patched || windows == NULL || g_get_monotonic_time () >= scan_deadline) {
+        scan_source_id = 0;
+        return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
 }
 
-static guint patch_idle_id = 0;
-
 static void
 schedule_patch (void)
 {
-    /* One persistent idle poller for the life of the process. The callbacks are
-     * called on every right-click, so without this guard each call would spawn
-     * another repeating source and multiply the tree walk. */
-    if (patch_idle_id == 0)
-        patch_idle_id = g_idle_add (patch_all_popovers, NULL);
+    /* Bounded, request-scoped scan. A permanent g_idle_add() poller here would
+     * keep the main loop permanently busy (idle sources are always ready, so
+     * the callback runs back-to-back) and pin a core at 100% for as long as the
+     * process lives — including short-lived --gapplication-service instances
+     * that never exit while the source exists. */
+    scan_deadline = g_get_monotonic_time () + SCAN_MAX_US;
+
+    if (scan_source_id != 0)
+        return;   /* a scan is already running; it now runs until the new deadline */
+
+    scan_source_id = g_timeout_add (SCAN_INTERVAL_MS, scan_tick, NULL);
 }
 
 /* --- NautilusMenuProvider ------------------------------------------------ */
@@ -153,6 +180,11 @@ nautilus_module_initialize (GTypeModule *module)
 void
 nautilus_module_shutdown (void)
 {
+    /* Never leave a source behind in a process that may outlive this module. */
+    if (scan_source_id != 0) {
+        g_source_remove (scan_source_id);
+        scan_source_id = 0;
+    }
 }
 
 void
